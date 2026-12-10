@@ -1,6 +1,7 @@
 import Crypto
 import Foundation
 import GitHubAccessModels
+import GitHubAccessVapor
 import NIOConcurrencyHelpers
 import Vapor
 
@@ -60,6 +61,17 @@ public final class FakeGitHub: @unchecked Sendable {
         var requests: [RecordedRequest] = []
         var storageRequests: [RecordedRequest] = []
         var nextAssetID: Int64 = 9_000
+        // Runner hosting, keyed by "orgs/<org>" or "repos/<owner>/<name>".
+        var runners: [String: [GitHubSelfHostedRunner]] = [:]
+        var nextRunnerID: Int64 = 50_000
+        var jitConfigs: [Int64: String] = [:]
+        var variables: [String: [String: String]] = [:]
+        var runnerGroups: [String: [Int64: GitHubRunnerGroup]] = [:]
+        var repositoryDetails: [String: GitHubRepositoryDetails] = [:]
+        var forkPullRequestWorkflows: [String: Bool] = [:]
+        var permissions: [String: [String: GitHubCollaboratorPermission]] = [:]
+        var memberships: [String: [String: GitHubOrganizationMembership]] = [:]
+        var jobs: [String: [GitHubWorkflowJob]] = [:]
     }
 
     // MARK: Lifecycle
@@ -160,6 +172,77 @@ public final class FakeGitHub: @unchecked Sendable {
     /// What `POST /app-manifests/<code>/conversions` returns for `code`, once.
     public func addManifestConversion(code: String, _ conversion: GitHubAppManifestConversion) {
         lock.withLock { state.conversions[code] = conversion }
+    }
+
+    // MARK: Scripting runners
+
+    /// The runners registered in `scope`, in registration order.
+    public func runners(in scope: GitHubRunnerScope) -> [GitHubSelfHostedRunner] {
+        lock.withLock { state.runners[Self.key(scope)] ?? [] }
+    }
+
+    /// Registers a runner as if it had been configured by hand.
+    public func addRunner(_ runner: GitHubSelfHostedRunner, in scope: GitHubRunnerScope) {
+        lock.withLock { state.runners[Self.key(scope), default: []].append(runner) }
+    }
+
+    /// Marks a runner busy or idle, as GitHub does when it hands it a job.
+    public func setRunner(id: Int64, busy: Bool, status: String = "online") {
+        lock.withLock {
+            for key in state.runners.keys {
+                if let index = state.runners[key]?.firstIndex(where: { $0.id == id }) {
+                    state.runners[key]?[index].busy = busy
+                    state.runners[key]?[index].status = status
+                }
+            }
+        }
+    }
+
+    /// Removes a runner the way GitHub removes a JIT runner after its job.
+    public func finishRunner(id: Int64) {
+        lock.withLock { for key in state.runners.keys { state.runners[key]?.removeAll { $0.id == id } } }
+    }
+
+    /// The JIT configuration issued for runner `id`, to check it reached the right place.
+    public func jitConfig(forRunner id: Int64) -> String? {
+        lock.withLock { state.jitConfigs[id] }
+    }
+
+    /// The Actions variables set in `scope`.
+    public func variables(in scope: GitHubRunnerScope) -> [String: String] {
+        lock.withLock { state.variables[Self.key(scope)] ?? [:] }
+    }
+
+    public func addRunnerGroup(_ group: GitHubRunnerGroup, organization: String) {
+        lock.withLock { state.runnerGroups["orgs/\(organization)", default: [:]][group.id] = group }
+    }
+
+    /// What `GET /repos/<owner>/<name>` reports, and the fork pull request setting when given.
+    public func addRepositoryDetails(_ details: GitHubRepositoryDetails, runsForkPullRequestWorkflows: Bool? = nil) {
+        lock.withLock {
+            state.repositoryDetails[details.fullName] = details
+            state.forkPullRequestWorkflows[details.fullName] = runsForkPullRequestWorkflows
+        }
+    }
+
+    public func setPermission(_ permission: GitHubCollaboratorPermission, of username: String, in repository: String) {
+        lock.withLock { state.permissions[repository, default: [:]][username] = permission }
+    }
+
+    public func setMembership(_ membership: GitHubOrganizationMembership?, of username: String, in organization: String) {
+        lock.withLock { state.memberships[organization, default: [:]][username] = membership }
+    }
+
+    /// Adds a job to `repository`. A `queued` job's run shows up as a queued run.
+    public func addJob(_ job: GitHubWorkflowJob, in repository: String) {
+        lock.withLock { state.jobs[repository, default: []].append(job) }
+    }
+
+    private static func key(_ scope: GitHubRunnerScope) -> String {
+        switch scope {
+        case .organization(let login): return "orgs/\(login)"
+        case .repository(let repository): return "repos/\(repository)"
+        }
     }
 
     /// Makes `token` fail with `401` from now on, like a token for an installation that was removed.
@@ -350,6 +433,198 @@ public final class FakeGitHub: @unchecked Sendable {
                 return try message("Not Found", .notFound)
             }
             return try json(conversion, status: .created)
+        }
+
+        routeRunners()
+    }
+
+    private func routeRunners() {
+        // Installation lookups, as the App.
+        // RoutingKit refuses two parameter names at one position, so each prefix keeps the name its
+        // other routes use.
+        let lookups: [(PathComponent, String)] = [("orgs", "org"), ("users", "user")]
+        for (prefix, parameter) in lookups {
+            api.get(prefix, .parameter(parameter), "installation") { [self] request -> Response in
+                record(request)
+                guard isAppJWT(request) else { return try message("A JSON web token could not be decoded", .unauthorized) }
+                let account = request.parameters.get(parameter) ?? ""
+                let found = lock.withLock { state.installations.values.first { $0.account?.login?.lowercased() == account.lowercased() } }
+                guard let found else { return try message("Not Found", .notFound) }
+                return try json(found)
+            }
+        }
+        api.get("repos", ":owner", ":repo", "installation") { [self] request -> Response in
+            record(request)
+            guard isAppJWT(request) else { return try message("A JSON web token could not be decoded", .unauthorized) }
+            let repository = "\(request.parameters.get("owner") ?? "")/\(request.parameters.get("repo") ?? "")"
+            let found: GitHubInstallation? = lock.withLock {
+                guard let id = state.repositories.first(where: { $0.value.contains { $0.fullName == repository } })?.key else { return nil }
+                return state.installations[id]
+            }
+            guard let found else { return try message("Not Found", .notFound) }
+            return try json(found)
+        }
+
+        // Runners and variables, for organisations and repositories alike.
+        let scopes: [([PathComponent], (Request) -> String)] = [
+            (["orgs", ":org"], { "orgs/\($0.parameters.get("org") ?? "")" }),
+            (["repos", ":owner", ":repo"], { "repos/\($0.parameters.get("owner") ?? "")/\($0.parameters.get("repo") ?? "")" }),
+        ]
+        for (prefix, scopeKey) in scopes {
+            api.post(prefix + ["actions", "runners", "generate-jitconfig"]) { [self] request -> Response in
+                record(request)
+                if case .refused(let response) = installation(for: request) { return response }
+                struct Body: Decodable { var name: String; var runner_group_id: Int64; var labels: [String] }
+                guard let body = try? request.content.decode(Body.self), !body.labels.isEmpty else {
+                    return try message("Invalid request", .unprocessableEntity)
+                }
+                let key = scopeKey(request)
+                let result: GitHubSelfHostedRunner? = lock.withLock {
+                    guard !(state.runners[key] ?? []).contains(where: { $0.name == body.name }) else { return nil }
+                    state.nextRunnerID += 1
+                    let runner = GitHubSelfHostedRunner(
+                        id: state.nextRunnerID, name: body.name, status: "offline", busy: false,
+                        labels: body.labels.map(GitHubSelfHostedRunner.Label.init(name:))
+                    )
+                    state.runners[key, default: []].append(runner)
+                    state.jitConfigs[runner.id] = "fake-jit-\(UUID().uuidString)"
+                    return runner
+                }
+                guard let result else { return try message("Already exists - A runner with the name already exists.", .conflict) }
+                struct Reply: Encodable { var runner: GitHubSelfHostedRunner; var encoded_jit_config: String }
+                let config = lock.withLock { state.jitConfigs[result.id] ?? "" }
+                return try json(Reply(runner: result, encoded_jit_config: config), status: .created)
+            }
+
+            api.get(prefix + ["actions", "runners"]) { [self] request -> Response in
+                record(request)
+                if case .refused(let response) = installation(for: request) { return response }
+                let all = lock.withLock { state.runners[scopeKey(request)] ?? [] }
+                struct Wrapper: Encodable { var total_count: Int; var runners: [GitHubSelfHostedRunner] }
+                return try page(all, for: request) { slice, total in Wrapper(total_count: total, runners: slice) }
+            }
+
+            api.get(prefix + ["actions", "runners", ":id"]) { [self] request -> Response in
+                record(request)
+                if case .refused(let response) = installation(for: request) { return response }
+                let id = request.parameters.get("id", as: Int64.self)
+                guard let runner = lock.withLock({ state.runners[scopeKey(request)]?.first { $0.id == id } }) else {
+                    return try message("Not Found", .notFound)
+                }
+                return try json(runner)
+            }
+
+            api.delete(prefix + ["actions", "runners", ":id"]) { [self] request -> Response in
+                record(request)
+                if case .refused(let response) = installation(for: request) { return response }
+                let id = request.parameters.get("id", as: Int64.self)
+                let removed: Bool? = lock.withLock {
+                    guard let runner = state.runners[scopeKey(request)]?.first(where: { $0.id == id }) else { return nil }
+                    // GitHub refuses to remove a runner that is running a job.
+                    guard !runner.busy else { return false }
+                    state.runners[scopeKey(request)]?.removeAll { $0.id == id }
+                    return true
+                }
+                switch removed {
+                case nil: return try message("Not Found", .notFound)
+                case false?: return try message("Bad request - Runner \(id ?? 0) is still running a job.", .unprocessableEntity)
+                case true?: return Response(status: .noContent)
+                }
+            }
+
+            api.patch(prefix + ["actions", "variables", ":name"]) { [self] request -> Response in
+                record(request)
+                if case .refused(let response) = installation(for: request) { return response }
+                struct Body: Decodable { var value: String }
+                let name = request.parameters.get("name") ?? ""
+                guard let body = try? request.content.decode(Body.self) else { return try message("Invalid request", .unprocessableEntity) }
+                let updated: Bool = lock.withLock {
+                    guard state.variables[scopeKey(request)]?[name] != nil else { return false }
+                    state.variables[scopeKey(request)]?[name] = body.value
+                    return true
+                }
+                return updated ? Response(status: .noContent) : try message("Not Found", .notFound)
+            }
+
+            api.post(prefix + ["actions", "variables"]) { [self] request -> Response in
+                record(request)
+                if case .refused(let response) = installation(for: request) { return response }
+                struct Body: Decodable { var name: String; var value: String }
+                guard let body = try? request.content.decode(Body.self) else { return try message("Invalid request", .unprocessableEntity) }
+                let created: Bool = lock.withLock {
+                    guard state.variables[scopeKey(request)]?[body.name] == nil else { return false }
+                    state.variables[scopeKey(request), default: [:]][body.name] = body.value
+                    return true
+                }
+                return created ? try json([String: String](), status: .created) : try message("Already exists", .conflict)
+            }
+        }
+
+        api.get("orgs", ":org", "actions", "runner-groups", ":id") { [self] request -> Response in
+            record(request)
+            if case .refused(let response) = installation(for: request) { return response }
+            let id = request.parameters.get("id", as: Int64.self) ?? 0
+            guard let group = lock.withLock({ state.runnerGroups["orgs/\(request.parameters.get("org") ?? "")"]?[id] }) else {
+                return try message("Not Found", .notFound)
+            }
+            return try json(group)
+        }
+
+        api.get("orgs", ":org", "memberships", ":user") { [self] request -> Response in
+            record(request)
+            if case .refused(let response) = installation(for: request) { return response }
+            let org = request.parameters.get("org") ?? "", user = request.parameters.get("user") ?? ""
+            guard let membership = lock.withLock({ state.memberships[org]?[user] }) else { return try message("Not Found", .notFound) }
+            return try json(membership)
+        }
+
+        api.get("repos", ":owner", ":repo") { [self] request -> Response in
+            record(request)
+            if case .refused(let response) = installation(for: request) { return response }
+            let repository = "\(request.parameters.get("owner") ?? "")/\(request.parameters.get("repo") ?? "")"
+            guard let details = lock.withLock({ state.repositoryDetails[repository] }) else { return try message("Not Found", .notFound) }
+            return try json(details)
+        }
+
+        api.get("repos", ":owner", ":repo", "actions", "permissions", "fork-pr-workflows-private-repos") { [self] request -> Response in
+            record(request)
+            if case .refused(let response) = installation(for: request) { return response }
+            let repository = "\(request.parameters.get("owner") ?? "")/\(request.parameters.get("repo") ?? "")"
+            guard let runs = lock.withLock({ state.forkPullRequestWorkflows[repository] }) else { return try message("Not Found", .notFound) }
+            return try json(["run_workflows_from_fork_pull_requests": runs])
+        }
+
+        api.get("repos", ":owner", ":repo", "collaborators", ":user", "permission") { [self] request -> Response in
+            record(request)
+            if case .refused(let response) = installation(for: request) { return response }
+            let repository = "\(request.parameters.get("owner") ?? "")/\(request.parameters.get("repo") ?? "")"
+            let user = request.parameters.get("user") ?? ""
+            guard let permission = lock.withLock({ state.permissions[repository]?[user] }) else {
+                return try message("\(user) is not a user", .notFound)
+            }
+            return try json(permission)
+        }
+
+        api.get("repos", ":owner", ":repo", "actions", "runs") { [self] request -> Response in
+            record(request)
+            if case .refused(let response) = installation(for: request) { return response }
+            let repository = "\(request.parameters.get("owner") ?? "")/\(request.parameters.get("repo") ?? "")"
+            let status = request.query[String.self, at: "status"]
+            let jobs = lock.withLock { state.jobs[repository] ?? [] }
+            let runIDs = Array(Set(jobs.filter { status == nil || $0.status == status }.map(\.runID))).sorted()
+            struct Run: Encodable { var id: Int64; var status: String }
+            struct Wrapper: Encodable { var total_count: Int; var workflow_runs: [Run] }
+            return try json(Wrapper(total_count: runIDs.count, workflow_runs: runIDs.map { Run(id: $0, status: status ?? "queued") }))
+        }
+
+        api.get("repos", ":owner", ":repo", "actions", "runs", ":id", "jobs") { [self] request -> Response in
+            record(request)
+            if case .refused(let response) = installation(for: request) { return response }
+            let repository = "\(request.parameters.get("owner") ?? "")/\(request.parameters.get("repo") ?? "")"
+            let id = request.parameters.get("id", as: Int64.self)
+            let jobs = lock.withLock { (state.jobs[repository] ?? []).filter { $0.runID == id } }
+            struct Wrapper: Encodable { var total_count: Int; var jobs: [GitHubWorkflowJob] }
+            return try page(jobs, for: request) { slice, total in Wrapper(total_count: total, jobs: slice) }
         }
     }
 

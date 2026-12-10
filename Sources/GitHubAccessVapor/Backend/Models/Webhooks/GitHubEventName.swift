@@ -44,6 +44,9 @@ extension GitHubEventName {
     /// A release was published, edited, deleted, or otherwise changed.
     public static let release: GitHubEventName = "release"
 
+    /// A workflow job was queued, started, or finished.
+    public static let workflowJob: GitHubEventName = "workflow_job"
+
     /// Sent once when a webhook is created, to confirm it is reachable.
     public static let ping: GitHubEventName = "ping"
 }
