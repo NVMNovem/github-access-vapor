@@ -466,7 +466,7 @@ public final class FakeGitHub: @unchecked Sendable {
         }
 
         // Runners and variables, for organisations and repositories alike.
-        let scopes: [([PathComponent], (Request) -> String)] = [
+        let scopes: [([PathComponent], @Sendable (Request) -> String)] = [
             (["orgs", ":org"], { "orgs/\($0.parameters.get("org") ?? "")" }),
             (["repos", ":owner", ":repo"], { "repos/\($0.parameters.get("owner") ?? "")/\($0.parameters.get("repo") ?? "")" }),
         ]

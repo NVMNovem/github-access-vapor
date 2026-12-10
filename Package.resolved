@@ -1,5 +1,5 @@
 {
-  "originHash" : "6fc0edf87e22dd5849b9b3f25169bdc9cf0d4bb9830225e2ba4ff7fc9c8f69d1",
+  "originHash" : "5ed665aaa50d0f1ba386a87bacffbf998e3d9c723334fd3845eab08d09b176b8",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -143,15 +143,6 @@
       "state" : {
         "revision" : "6675bc0ff86e61436e615df6fc5174e043e57924",
         "version" : "1.4.1"
-      }
-    },
-    {
-      "identity" : "swift-configuration",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-configuration.git",
-      "state" : {
-        "revision" : "8bae88f79dbddec793390c5bf3e2abb4ac2ece42",
-        "version" : "1.2.2"
       }
     },
     {
