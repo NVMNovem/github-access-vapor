@@ -191,6 +191,34 @@ elsewhere (the manifest flow hands them over once) calls
 `await app.gitHubAccess.useCredentials(GitHubAppCredentials(appID:privateKeyPEM:))`. See the
 *Setting up the GitHub App* article for the manifest flow.
 
+## Self-hosted runners
+
+For an App that hosts runners (the `homerunRunner` manifest preset in github-access-api), an
+installation client also registers just-in-time runners, manages Actions variables, lists queued
+jobs, and answers who administers an organisation or repository, all as the installation, so no
+user token has to be kept:
+
+```swift
+let github = app.gitHubAccess.client(for: installationID)
+let scope = GitHubRunnerScope.organization("funico-nv")
+
+let jit = try await github.generateJITConfig(in: scope, name: "homerun-mac-1", labels: ["self-hosted", "macOS", "arm64"], runnerGroupID: 3)
+// jit.encodedJITConfig is a credential: hand it to the runner, never log it (its description redacts it).
+
+let isAdmin = try await github.organizationMembership(of: "damian", in: "funico-nv")?.isActiveAdmin == true
+try await github.setVariable("HOMERUN_HEARTBEAT", value: "\(Int(Date().timeIntervalSince1970))", in: scope)
+
+app.gitHubEvents.on(.workflowJob) { event, request in
+    guard event.action == .queued, event.workflowJob.labels.contains("homerun") else { return }
+    // wake a runner host
+}
+```
+
+`app.gitHubAccess.installation(forOrganization:)`, `installation(forUser:)` and
+`installation(forRepository:)` find the installation for an account. `FakeGitHub` serves all of
+these endpoints, with scripting for runners, variables, runner groups, memberships, permissions and
+jobs.
+
 ## Webhooks
 
 ```swift

@@ -39,6 +39,7 @@ let package = Package(
         .target(
             name: "GitHubAccessVaporTesting",
             dependencies: [
+                "GitHubAccessVapor",
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "Vapor", package: "vapor"),
                 .product(name: "GitHubAccessModels", package: "github-access-api")

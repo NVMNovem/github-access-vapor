@@ -30,6 +30,31 @@ extension Application.GitHubAccess {
         try await GitHubAPI(store.application).pages([GitHubInstallation].self, "/app/installations", auth: .app) { $0 }
     }
 
+    /// The installation on organisation `login`, or `nil` when the App is not installed there.
+    public func installation(forOrganization login: String) async throws -> GitHubInstallation? {
+        guard GitHubInstallationClient.isName(login) else { throw Abort(.badRequest, reason: "An organisation is written as its login.") }
+        return try await lookUpInstallation("/orgs/\(login)/installation")
+    }
+
+    /// The installation on user account `login`, or `nil` when the App is not installed there.
+    public func installation(forUser login: String) async throws -> GitHubInstallation? {
+        guard GitHubInstallationClient.isName(login) else { throw Abort(.badRequest, reason: "A user is written as their login.") }
+        return try await lookUpInstallation("/users/\(login)/installation")
+    }
+
+    /// The installation that reaches `repository` (`owner/name`), or `nil` when none does.
+    public func installation(forRepository repository: String) async throws -> GitHubInstallation? {
+        try await lookUpInstallation("\(try GitHubInstallationClient.repositoryPath(repository))/installation")
+    }
+
+    private func lookUpInstallation(_ path: String) async throws -> GitHubInstallation? {
+        let api = GitHubAPI(store.application)
+        let response = try await api.send(.GET, path, auth: .app)
+        if response.status == .notFound { return nil }
+        try api.check(response, success: [.ok])
+        return try api.decode(GitHubInstallation.self, from: response)
+    }
+
     /// REST access as one installation: repositories, releases and release assets.
     ///
     /// The installation token is minted, cached and renewed by `installationToken(for:)`; a token
