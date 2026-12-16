@@ -34,9 +34,9 @@ struct GitHubInstallationClientRunnersTests {
         try await withGitHub { app, github in
             let client = app.gitHubAccess.client(for: 7)
             let config = try await client.generateJITConfig(
-                in: .organization("funico-nv"), name: "homerun-1", labels: ["self-hosted", "linux", "arm64"], runnerGroupID: 3
+                in: .organization("funico-nv"), name: "ci-runner-1", labels: ["self-hosted", "linux", "arm64"], runnerGroupID: 3
             )
-            #expect(config.runner.name == "homerun-1")
+            #expect(config.runner.name == "ci-runner-1")
             #expect(config.runner.labels.map(\.name) == ["self-hosted", "linux", "arm64"])
             #expect(config.encodedJITConfig == github.jitConfig(forRunner: config.runner.id))
             #expect(!"\(config)".contains(config.encodedJITConfig))
@@ -69,9 +69,9 @@ struct GitHubInstallationClientRunnersTests {
     func setsVariable() async throws {
         try await withGitHub { app, github in
             let client = app.gitHubAccess.client(for: 7)
-            try await client.setVariable("HOMERUN_HEARTBEAT", value: "1", in: .organization("funico-nv"))
-            try await client.setVariable("HOMERUN_HEARTBEAT", value: "2", in: .organization("funico-nv"))
-            #expect(github.variables(in: .organization("funico-nv")) == ["HOMERUN_HEARTBEAT": "2"])
+            try await client.setVariable("RUNNER_HEARTBEAT", value: "1", in: .organization("funico-nv"))
+            try await client.setVariable("RUNNER_HEARTBEAT", value: "2", in: .organization("funico-nv"))
+            #expect(github.variables(in: .organization("funico-nv")) == ["RUNNER_HEARTBEAT": "2"])
             await #expect(throws: Abort.self) { try await client.setVariable("../x", value: "1", in: .organization("funico-nv")) }
         }
     }
@@ -91,7 +91,7 @@ struct GitHubInstallationClientRunnersTests {
     func safetyFacts() async throws {
         try await withGitHub { app, github in
             github.addRepositoryDetails(GitHubRepositoryDetails(fullName: "funico-nv/app", isPrivate: true), runsForkPullRequestWorkflows: false)
-            github.addRunnerGroup(GitHubRunnerGroup(id: 3, name: "homerun", allowsPublicRepositories: false), organization: "funico-nv")
+            github.addRunnerGroup(GitHubRunnerGroup(id: 3, name: "private-runners", allowsPublicRepositories: false), organization: "funico-nv")
             let client = app.gitHubAccess.client(for: 7)
             let repository = try await client.repository("funico-nv/app")
             #expect(repository.visibility == "private")
@@ -100,7 +100,7 @@ struct GitHubInstallationClientRunnersTests {
             github.addRunnerGroup(GitHubRunnerGroup(id: 1, name: "Default", allowsPublicRepositories: true), organization: "funico-nv")
             do {
                 let groups = try await client.runnerGroups(organization: "funico-nv")
-                #expect(groups.map(\.name) == ["Default", "homerun"])
+                #expect(groups.map(\.name) == ["Default", "private-runners"])
                 #expect(groups.map(\.allowsPublicRepositories) == [true, false])
             }
             do { let none = try await client.runnerGroups(organization: "nobody"); #expect(none.isEmpty) }
@@ -126,11 +126,37 @@ struct GitHubInstallationClientRunnersTests {
     @Test("queued jobs are collected from queued runs")
     func queuedJobs() async throws {
         try await withGitHub { app, github in
-            github.addJob(GitHubWorkflowJob(id: 1, runID: 10, status: "queued", labels: ["self-hosted", "homerun"]), in: "funico-nv/app")
+            github.addJob(GitHubWorkflowJob(id: 1, runID: 10, status: "queued", labels: ["self-hosted", "build-farm"]), in: "funico-nv/app")
             github.addJob(GitHubWorkflowJob(id: 2, runID: 10, status: "in_progress"), in: "funico-nv/app")
             github.addJob(GitHubWorkflowJob(id: 3, runID: 11, status: "queued"), in: "funico-nv/app")
             let jobs = try await app.gitHubAccess.client(for: 7).queuedJobs(in: "funico-nv/app")
             #expect(jobs.map(\.id).sorted() == [1, 3])
+        }
+    }
+
+    @Test("a run is cancelled, then its cancelled jobs re-run")
+    func cancelAndRerun() async throws {
+        try await withGitHub { app, github in
+            github.addJob(GitHubWorkflowJob(id: 1, runID: 20, status: "queued", labels: ["build-farm"]), in: "funico-nv/app")
+            github.addJob(GitHubWorkflowJob(id: 2, runID: 20, status: "completed", conclusion: "success"), in: "funico-nv/app")
+            let client = app.gitHubAccess.client(for: 7)
+
+            do { let run = try await client.workflowRun(id: 20, in: "funico-nv/app"); #expect(run?.status == "queued") }
+            do { let run = try await client.workflowRun(id: 99, in: "funico-nv/app"); #expect(run == nil) }
+            await #expect(throws: GitHubAPIError.self) { try await client.rerunFailedJobs(ofRun: 20, in: "funico-nv/app") }
+
+            #expect(try await client.cancelWorkflowRun(id: 20, in: "funico-nv/app"))
+            do {
+                let run = try await client.workflowRun(id: 20, in: "funico-nv/app")
+                #expect(run?.isCompleted == true && run?.conclusion == "cancelled")
+            }
+            #expect(try await client.queuedJobs(in: "funico-nv/app").isEmpty)
+            #expect(try await client.cancelWorkflowRun(id: 20, in: "funico-nv/app") == false)
+
+            try await client.rerunFailedJobs(ofRun: 20, in: "funico-nv/app")
+            do { let run = try await client.workflowRun(id: 20, in: "funico-nv/app"); #expect(run?.status == "queued" && run?.runAttempt == 2) }
+            #expect(github.cancelledRuns(in: "funico-nv/app") == [20])
+            #expect(github.rerunRuns(in: "funico-nv/app") == [20])
         }
     }
 

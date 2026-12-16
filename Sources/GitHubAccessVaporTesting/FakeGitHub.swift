@@ -72,6 +72,10 @@ public final class FakeGitHub: @unchecked Sendable {
         var permissions: [String: [String: GitHubCollaboratorPermission]] = [:]
         var memberships: [String: [String: GitHubOrganizationMembership]] = [:]
         var jobs: [String: [GitHubWorkflowJob]] = [:]
+        /// Runs with a state of their own, by repository and id; others follow their jobs.
+        var runs: [String: [Int64: GitHubWorkflowRun]] = [:]
+        var cancelledRuns: [String: [Int64]] = [:]
+        var rerunRuns: [String: [Int64]] = [:]
     }
 
     // MARK: Lifecycle
@@ -232,6 +236,12 @@ public final class FakeGitHub: @unchecked Sendable {
     public func setMembership(_ membership: GitHubOrganizationMembership?, of username: String, in organization: String) {
         lock.withLock { state.memberships[organization, default: [:]][username] = membership }
     }
+
+    /// Runs of `repository` that were cancelled through the API, in order.
+    public func cancelledRuns(in repository: String) -> [Int64] { lock.withLock { state.cancelledRuns[repository] ?? [] } }
+
+    /// Runs of `repository` whose failed jobs were re-run through the API, in order.
+    public func rerunRuns(in repository: String) -> [Int64] { lock.withLock { state.rerunRuns[repository] ?? [] } }
 
     /// Adds a job to `repository`. A `queued` job's run shows up as a queued run.
     public func addJob(_ job: GitHubWorkflowJob, in repository: String) {
@@ -625,6 +635,57 @@ public final class FakeGitHub: @unchecked Sendable {
             return try json(Wrapper(total_count: runIDs.count, workflow_runs: runIDs.map { Run(id: $0, status: status ?? "queued") }))
         }
 
+        // A run: its own state once cancelled or re-run, otherwise derived from its jobs.
+        api.get("repos", ":owner", ":repo", "actions", "runs", ":id") { [self] request -> Response in
+            record(request)
+            if case .refused(let response) = installation(for: request) { return response }
+            let repository = "\(request.parameters.get("owner") ?? "")/\(request.parameters.get("repo") ?? "")"
+            let id = request.parameters.get("id", as: Int64.self) ?? 0
+            guard let run = lock.withLock({ runState(id, in: repository) }) else { return try message("Not Found", .notFound) }
+            return try json(run)
+        }
+
+        // Cancelling completes the run at once here, with its unfinished jobs cancelled.
+        api.post("repos", ":owner", ":repo", "actions", "runs", ":id", "cancel") { [self] request -> Response in
+            record(request)
+            if case .refused(let response) = installation(for: request) { return response }
+            let repository = "\(request.parameters.get("owner") ?? "")/\(request.parameters.get("repo") ?? "")"
+            let id = request.parameters.get("id", as: Int64.self) ?? 0
+            let outcome: HTTPStatus = lock.withLock {
+                guard let run = runState(id, in: repository) else { return .notFound }
+                guard !run.isCompleted else { return .conflict }
+                state.runs[repository, default: [:]][id] = GitHubWorkflowRun(id: id, status: "completed", conclusion: "cancelled",
+                                                                            runAttempt: run.runAttempt)
+                state.jobs[repository] = (state.jobs[repository] ?? []).map { job in
+                    guard job.runID == id, job.status != "completed" else { return job }
+                    var job = job
+                    job.status = "completed"
+                    job.conclusion = "cancelled"
+                    return job
+                }
+                state.cancelledRuns[repository, default: []].append(id)
+                return .accepted
+            }
+            if outcome == .accepted { return try json([String: String](), status: .accepted) }
+            return try message(outcome == .conflict ? "Cannot cancel a workflow run that is completed." : "Not Found", outcome)
+        }
+
+        api.post("repos", ":owner", ":repo", "actions", "runs", ":id", "rerun-failed-jobs") { [self] request -> Response in
+            record(request)
+            if case .refused(let response) = installation(for: request) { return response }
+            let repository = "\(request.parameters.get("owner") ?? "")/\(request.parameters.get("repo") ?? "")"
+            let id = request.parameters.get("id", as: Int64.self) ?? 0
+            let outcome: HTTPStatus = lock.withLock {
+                guard let run = runState(id, in: repository) else { return .notFound }
+                guard run.isCompleted else { return .forbidden }
+                state.runs[repository, default: [:]][id] = GitHubWorkflowRun(id: id, status: "queued", runAttempt: (run.runAttempt ?? 1) + 1)
+                state.rerunRuns[repository, default: []].append(id)
+                return .created
+            }
+            if outcome == .created { return try json([String: String](), status: .created) }
+            return try message(outcome == .forbidden ? "This workflow run is not completed." : "Not Found", outcome)
+        }
+
         api.get("repos", ":owner", ":repo", "actions", "runs", ":id", "jobs") { [self] request -> Response in
             record(request)
             if case .refused(let response) = installation(for: request) { return response }
@@ -634,6 +695,19 @@ public final class FakeGitHub: @unchecked Sendable {
             struct Wrapper: Encodable { var total_count: Int; var jobs: [GitHubWorkflowJob] }
             return try page(jobs, for: request) { slice, total in Wrapper(total_count: total, jobs: slice) }
         }
+    }
+
+    /// Call with the lock held.
+    private func runState(_ id: Int64, in repository: String) -> GitHubWorkflowRun? {
+        if let run = state.runs[repository]?[id] { return run }
+        let jobs = (state.jobs[repository] ?? []).filter { $0.runID == id }
+        guard !jobs.isEmpty else { return nil }
+        if jobs.allSatisfy({ $0.status == "completed" }) {
+            let failed = jobs.contains { $0.conclusion == "failure" || $0.conclusion == "cancelled" }
+            return GitHubWorkflowRun(id: id, status: "completed", conclusion: failed ? "failure" : "success", runAttempt: 1)
+        }
+        let status = jobs.contains { $0.status == "in_progress" } ? "in_progress" : "queued"
+        return GitHubWorkflowRun(id: id, status: status, runAttempt: 1)
     }
 
     private func routeStorage() {

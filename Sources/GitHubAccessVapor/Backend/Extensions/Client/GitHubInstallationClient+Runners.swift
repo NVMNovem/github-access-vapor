@@ -9,8 +9,8 @@ import Vapor
 /// Self-hosted runners, Actions variables and queued jobs, for an App that hosts runners.
 ///
 /// Needs `organization_self_hosted_runners: write` for organisations, `administration: write` for
-/// repositories, `actions_variables`/`organization_actions_variables: write` for variables, and
-/// `actions: read` for jobs.
+/// repositories, `actions_variables`/`organization_actions_variables: write` for variables,
+/// `actions: read` for jobs and runs, and `actions: write` to cancel or re-run a run.
 extension GitHubInstallationClient {
 
     // MARK: Runners
@@ -110,6 +110,37 @@ extension GitHubInstallationClient {
             queued += jobs.filter { $0.status == "queued" }
         }
         return queued
+    }
+
+    // MARK: Workflow runs
+
+    /// One workflow run, or `nil` when GitHub does not know it.
+    public func workflowRun(id: Int64, in repository: String) async throws -> GitHubWorkflowRun? {
+        let path = try Self.repositoryPath(repository)
+        let response = try await api.send(.GET, "\(path)/actions/runs/\(id)", auth: .installation(installationID))
+        if response.status == .notFound { return nil }
+        try api.check(response, success: [.ok])
+        return try api.decode(GitHubWorkflowRun.self, from: response)
+    }
+
+    /// Asks GitHub to cancel a run. Cancelling is asynchronous: the run reaches `completed` with
+    /// conclusion `cancelled` a moment later (see ``workflowRun(id:in:)``).
+    ///
+    /// - Returns: `false` if the run had already completed (GitHub answers 409).
+    @discardableResult
+    public func cancelWorkflowRun(id: Int64, in repository: String) async throws -> Bool {
+        let path = try Self.repositoryPath(repository)
+        let response = try await api.send(.POST, "\(path)/actions/runs/\(id)/cancel", auth: .installation(installationID))
+        try api.check(response, success: [.accepted, .conflict])
+        return response.status == .accepted
+    }
+
+    /// Re-runs the failed and cancelled jobs of a completed run, as a new attempt. Each job's
+    /// `runs-on` is evaluated again, with the variables as they are now.
+    public func rerunFailedJobs(ofRun id: Int64, in repository: String) async throws {
+        let path = try Self.repositoryPath(repository)
+        let response = try await api.send(.POST, "\(path)/actions/runs/\(id)/rerun-failed-jobs", auth: .installation(installationID))
+        try api.check(response, success: [.created])
     }
 
     // MARK: Names
