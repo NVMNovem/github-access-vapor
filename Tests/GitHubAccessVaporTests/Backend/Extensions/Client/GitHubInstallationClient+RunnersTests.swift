@@ -97,6 +97,14 @@ struct GitHubInstallationClientRunnersTests {
             #expect(repository.visibility == "private")
             do { let value = try await client.runsForkPullRequestWorkflows(in: "funico-nv/app"); #expect(value == false) }
             do { let value = try await client.runnerGroup(id: 3, organization: "funico-nv"); #expect(value.allowsPublicRepositories == false) }
+            github.addRunnerGroup(GitHubRunnerGroup(id: 1, name: "Default", allowsPublicRepositories: true), organization: "funico-nv")
+            do {
+                let groups = try await client.runnerGroups(organization: "funico-nv")
+                #expect(groups.map(\.name) == ["Default", "homerun"])
+                #expect(groups.map(\.allowsPublicRepositories) == [true, false])
+            }
+            do { let none = try await client.runnerGroups(organization: "nobody"); #expect(none.isEmpty) }
+            await #expect(throws: Abort.self) { _ = try await client.runnerGroups(organization: "a/b") }
         }
     }
 
