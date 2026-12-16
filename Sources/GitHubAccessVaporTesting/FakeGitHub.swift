@@ -560,6 +560,14 @@ public final class FakeGitHub: @unchecked Sendable {
             }
         }
 
+        api.get("orgs", ":org", "actions", "runner-groups") { [self] request -> Response in
+            record(request)
+            if case .refused(let response) = installation(for: request) { return response }
+            let groups = lock.withLock { (state.runnerGroups["orgs/\(request.parameters.get("org") ?? "")"] ?? [:]).values.sorted { $0.id < $1.id } }
+            struct Wrapper: Encodable { var total_count: Int; var runner_groups: [GitHubRunnerGroup] }
+            return try page(groups, for: request) { slice, total in Wrapper(total_count: total, runner_groups: slice) }
+        }
+
         api.get("orgs", ":org", "actions", "runner-groups", ":id") { [self] request -> Response in
             record(request)
             if case .refused(let response) = installation(for: request) { return response }

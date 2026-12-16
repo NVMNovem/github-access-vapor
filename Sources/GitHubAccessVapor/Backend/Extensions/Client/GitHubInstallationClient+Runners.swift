@@ -64,6 +64,14 @@ extension GitHubInstallationClient {
         return try await api.json(GitHubRunnerGroup.self, .GET, "\(path)/actions/runner-groups/\(id)", auth: .installation(installationID))
     }
 
+    /// All of an organisation's runner groups, for a picker. Each says whether public
+    /// repositories may use it.
+    public func runnerGroups(organization: String) async throws -> [GitHubRunnerGroup] {
+        struct Page: Decodable, Sendable { var runner_groups: [GitHubRunnerGroup] }
+        let path = try GitHubRunnerScope.organization(organization).path()
+        return try await api.pages(Page.self, "\(path)/actions/runner-groups", auth: .installation(installationID)) { $0.runner_groups }
+    }
+
     // MARK: Variables
 
     /// Creates or updates an Actions variable. An organisation variable is created visible to
